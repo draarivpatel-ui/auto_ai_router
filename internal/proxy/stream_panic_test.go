@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/stretchr/testify/require"
 )
@@ -122,4 +124,86 @@ func TestCompatibilityStreamPanic(t *testing.T) {
 	require.ErrorIs(t, err, http.ErrAbortHandler)
 	require.ErrorIs(t, w.Close(), http.ErrAbortHandler)
 	require.ErrorIs(t, w.Close(), http.ErrAbortHandler)
+}
+
+func TestSecondConverterPanicWithSilentProvider(t *testing.T) {
+	p := NewTestProxyBuilder().Build()
+	cred := &config.CredentialConfig{Name: "test", Type: config.ProviderTypeAnthropic}
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reader, provider := io.Pipe()
+	defer provider.Close()
+	resp := &http.Response{Request: req, StatusCode: http.StatusOK, Body: reader}
+	logCtx := &RequestLogContext{Request: req, Credential: cred, IsResponsesAPI: true}
+	w := httptest.NewRecorder()
+	done := make(chan error, 1)
+	go func() {
+		// ResponseToMap panics when the response header cannot be marshaled.
+		meta := &responses.ResponsesMetadata{Text: make(chan int)}
+		done <- p.handleResponsesAPIStreaming(w, resp, cred, "model", logCtx, nil, meta)
+	}()
+	_, err := io.WriteString(provider, "data: {\"type\":\"message_start\"}\n\n")
+	require.NoError(t, err)
+	// Leave the provider open. The first converter is waiting for another event.
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, errStreamPanic)
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		require.Contains(t, w.Body.String(), "Request failed")
+		require.Equal(t, "stream_error", logCtx.StreamOutcome)
+	case <-time.After(3 * time.Second):
+		t.Fatal("second converter panic did not interrupt the upstream read")
+	}
+}
+
+type panicOnceStreamWriter struct {
+	*httptest.ResponseRecorder
+	panicAt int
+}
+
+func (w *panicOnceStreamWriter) Write(b []byte) (int, error) {
+	w.panicAt--
+	if w.panicAt == 0 {
+		panic("private compatibility detail")
+	}
+	return w.ResponseRecorder.Write(b)
+}
+
+func TestCompatibilityWorkerPanic(t *testing.T) {
+	const delta = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+	for _, tc := range []struct {
+		name    string
+		panicAt int
+		input   string
+	}{
+		{"before output", 1, strings.Repeat(delta, 1000)},
+		{"after output", 2, delta + delta},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewTestProxyBuilder().Build()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			target := &panicOnceStreamWriter{httptest.NewRecorder(), tc.panicAt}
+			w := newResponseCompatibilityWriter(target, compatlitellm.New(), req)
+			w.Header().Set("Content-Type", "text/event-stream")
+			logCtx := &RequestLogContext{Request: req}
+			resp := &http.Response{Request: req, StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.input))}
+			err := p.handleStreamingWithTokens(w, resp, "test", "model", logCtx, false)
+			require.ErrorIs(t, err, errStreamPanic)
+			require.ErrorIs(t, w.Close(), errStreamPanic)
+			require.Equal(t, "stream_error", logCtx.StreamOutcome)
+			require.Equal(t, "failure", logCtx.Status)
+			body := target.Body.String()
+			if tc.panicAt == 1 {
+				require.Equal(t, http.StatusInternalServerError, target.Code)
+				require.Equal(t, "application/json", target.Header().Get("Content-Type"))
+				require.NotContains(t, body, "partial")
+			} else {
+				require.Equal(t, http.StatusOK, target.Code)
+				require.Contains(t, body, "partial")
+				require.Equal(t, 1, strings.Count(body, "event: error"))
+			}
+			require.Equal(t, 1, strings.Count(body, "Request failed"))
+			require.NotContains(t, body, "private compatibility detail")
+			require.NotContains(t, body, "[DONE]")
+		})
+	}
 }
