@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -201,12 +202,13 @@ func (w *responseCompatibilityWriter) startStream() {
 	w.streamPipe = writer
 	w.streamDone = make(chan error, 1)
 	go func() {
+		var err error
+		defer func() { w.streamDone <- err }()
+		defer finishStreamPipe(w.request.Context(), slog.Default(), reader, &err)
 		ctx := w.compatContext()
 		ctx.StreamCostField = w.streamCostField
 		stream := w.transformer.Stream(ctx, reader)
-		_, err := io.Copy(flushingWriter{target: w.target}, stream)
-		_ = reader.CloseWithError(err)
-		w.streamDone <- err
+		_, err = io.Copy(flushingWriter{target: w.target}, stream)
 	}()
 }
 

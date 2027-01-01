@@ -263,8 +263,10 @@ func (p *Proxy) attemptSimulatedNonStream(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		var err error
+		defer finishStreamPipe(respCtx(resp), p.logger, pw, &err)
 		transformer, _ := p.simulatedTransformer(prepared, cred, conv, publicModel)
-		err := transformer(providerReader, modelID, &tokenCapturingWriter{
+		err = transformer(providerReader, modelID, &tokenCapturingWriter{
 			writer:     pw,
 			tokens:     &totalTokens,
 			completion: completion,
@@ -292,9 +294,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		if err != nil {
 			p.logger.ErrorContext(respCtx(resp), "Simulated non-stream transform goroutine error",
 				"provider", providerLabel, "error", err)
-			_ = pw.CloseWithError(fmt.Errorf("%s transform: %w", providerLabel, err))
-		} else {
-			_ = pw.Close()
+			err = fmt.Errorf("%s transform: %w", providerLabel, err)
 		}
 	}()
 
@@ -1196,12 +1196,14 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		var err error
+		defer finishStreamPipe(respCtx(resp), p.logger, pw, &err)
 		transformer := func(rr io.Reader, _ string, ww io.Writer) error {
 			return provResponses.StreamTo(rr, ww, publicModel, prepared.responsesMetadata, func(final *responses.Response) {
 				captured = final
 			})
 		}
-		err := transformer(providerReader, modelID, &tokenCapturingWriter{
+		err = transformer(providerReader, modelID, &tokenCapturingWriter{
 			writer:     pw,
 			tokens:     &totalTokens,
 			completion: completion,
@@ -1222,9 +1224,7 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 		if err != nil {
 			p.logger.ErrorContext(respCtx(resp), "Simulated native non-stream transform goroutine error",
 				"provider", providerLabel, "error", err)
-			_ = pw.CloseWithError(fmt.Errorf("%s transform: %w", providerLabel, err))
-		} else {
-			_ = pw.Close()
+			err = fmt.Errorf("%s transform: %w", providerLabel, err)
 		}
 	}()
 

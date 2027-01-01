@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -195,7 +197,9 @@ func (r *messagesSanitizingReadCloser) Close() error {
 func newMessagesSanitizingReadCloser(source io.ReadCloser, model string) io.ReadCloser {
 	reader, writer := io.Pipe()
 	go func() {
-		_ = writer.CloseWithError(anthropicconv.PassthroughMessagesStream(source, writer, model))
+		var err error
+		defer finishStreamPipe(context.Background(), slog.Default(), writer, &err)
+		err = anthropicconv.PassthroughMessagesStream(source, writer, model)
 	}()
 	return &messagesSanitizingReadCloser{PipeReader: reader, source: source}
 }

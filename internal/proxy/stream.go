@@ -1064,6 +1064,8 @@ func (p *Proxy) handleTransformedStreaming(
 	chunkCount := 0
 	go func() {
 		defer wg.Done()
+		var err error
+		defer finishStreamPipe(respCtx(resp), p.logger, pw, &err)
 		capture := &tokenCapturingWriter{
 			writer:     pw,
 			tokens:     &totalTokens,
@@ -1103,18 +1105,17 @@ func (p *Proxy) handleTransformedStreaming(
 		if cost != nil {
 			cost.observe = capture.observe
 		}
-		err := transformFunc(providerReader, modelID, capture)
+		err = transformFunc(providerReader, modelID, capture)
 		if tail := cost.rewrite(nil, true); len(tail) > 0 {
 			_, _ = pw.Write(tail)
 		}
 		if err != nil {
 			p.logger.ErrorContext(respCtx(resp), "Transform goroutine error",
 				"provider", providerName, "error", err, "chunks_written", chunkCount)
-			_ = pw.CloseWithError(fmt.Errorf("%s transform: %w", providerName, err))
+			err = fmt.Errorf("%s transform: %w", providerName, err)
 		} else {
 			p.logger.DebugContext(respCtx(resp), "Transform goroutine completed OK",
 				"provider", providerName, "chunks_written", chunkCount, "total_tokens", totalTokens)
-			_ = pw.Close()
 		}
 	}()
 
@@ -2155,6 +2156,14 @@ func (p *Proxy) streamToClient(
 		if err != nil {
 			var tail []byte
 			if !committed {
+				if errors.Is(err, errStreamPanic) {
+					if logCtx != nil {
+						logCtx.HTTPStatus = http.StatusInternalServerError
+					}
+					body := maskedUpstreamErrorBody(http.StatusInternalServerError, logContextRequestID(logCtx))
+					writeProviderStreamErrorBeforeCommit(w, http.StatusInternalServerError, body)
+					return err
+				}
 				if payload := initialCommit.FinalizeTerminalError(); payload != "" {
 					return writeEarlyStreamError(payload)
 				}
@@ -2164,6 +2173,11 @@ func (p *Proxy) streamToClient(
 			out := finishFilter.filter(cost.rewrite(tail, true), true)
 			if writeErr := writeStreamChunk(echoFilter.filter(out, true)); writeErr != nil {
 				return writeErr
+			}
+			if errors.Is(err, errStreamPanic) {
+				if writeErr := writeStreamChunk([]byte(streamPanicEvent)); writeErr != nil {
+					return writeErr
+				}
 			}
 			if flushPending {
 				// No need to clear flushPending here — every path below
@@ -2185,6 +2199,11 @@ func (p *Proxy) streamToClient(
 				}
 				p.logStreamHandlerError(ctx, "Streaming read error", err, "credential", credName)
 				return err
+			}
+			// The final write can return before the compatibility worker
+			// processes it. Join it before recording a successful stream.
+			if compat, ok := w.(*responseCompatibilityWriter); ok && compat.stream {
+				return compat.Close()
 			}
 			return nil
 		}
@@ -2256,7 +2275,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 
 	// Create a wrapper transformer that chains:
 	// Provider SSE -> Chat Completions SSE -> Responses API SSE
-	transformer := func(r io.Reader, _ string, w io.Writer) error {
+	transformer := func(r io.Reader, _ string, w io.Writer) (err error) {
 		if conv.IsPassthrough() {
 			p.logger.DebugContext(respCtx(resp), "Responses API streaming: passthrough mode (Chat Completions SSE → Responses SSE)",
 				"model", modelID, "provider", cred.Type)
@@ -2277,36 +2296,38 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer finishStreamPipe(respCtx(resp), p.logger, pw, &transformErr)
 			transformErr = conv.StreamTo(r, pw)
 			if transformErr != nil {
 				p.logger.ErrorContext(respCtx(resp), "Responses API streaming: provider→ChatCompletions transform failed",
 					"error", transformErr, "provider", cred.Type)
-				_ = pw.CloseWithError(transformErr)
 			} else {
 				p.logger.DebugContext(respCtx(resp), "Responses API streaming: provider→ChatCompletions transform completed OK",
 					"provider", cred.Type)
-				_ = pw.Close()
+			}
+		}()
+
+		// The second converter can panic too. Release a blocked provider
+		// writer and join it before the outer worker reports the error.
+		defer func() {
+			_ = pr.Close()
+			wg.Wait()
+			if err == nil {
+				err = transformErr
 			}
 		}()
 
 		// Then convert Chat Completions SSE to Responses API SSE. Not Kimi here —
 		// this branch is for providers needing native-format conversion (Vertex,
 		// Anthropic, Bedrock), none of which need the header-sourced TTL fallback.
-		err := responses.TransformChatStreamToResponsesWithMetaAndUsage(
+		err = responses.TransformChatStreamToResponsesWithMetaAndUsage(
 			pr, w, publicModel, reqMeta, false, 0, 0, onComplete,
 		)
-		_ = pr.Close()
-		wg.Wait() // ensure goroutine completes before reading transformErr
 		if err != nil {
 			p.logger.ErrorContext(respCtx(resp), "Responses API streaming: ChatCompletions→Responses transform failed",
 				"error", err, "provider", cred.Type)
-			return err
 		}
-		if transformErr != nil {
-			p.logger.ErrorContext(respCtx(resp), "Responses API streaming: provider transform error after Responses transform",
-				"error", transformErr, "provider", cred.Type)
-		}
-		return transformErr
+		return err
 	}
 
 	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, string(cred.Type), transformer, logCtx, conv.IsPassthrough(), deepSeekNativeCapableFor(modelID, converterModelID, cred))
@@ -2341,7 +2362,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		Stops:          logCtx.stops(),
 	})
 	cacheWrite5m, cacheWrite1h := kimiCacheWriteTTLFromHeaders(resp.Header)
-	transformer := func(reader io.Reader, _ string, writer io.Writer) error {
+	transformer := func(reader io.Reader, _ string, writer io.Writer) (err error) {
 		if conv.IsPassthrough() {
 			return anthropicconv.TransformChatStreamToMessages(reader, writer, publicModel, metadata, cacheWrite5m, cacheWrite1h)
 		}
@@ -2351,23 +2372,20 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer finishStreamPipe(respCtx(resp), p.logger, chatWriter, &providerErr)
 			providerErr = conv.StreamTo(reader, chatWriter)
-			if providerErr != nil {
-				_ = chatWriter.CloseWithError(providerErr)
-				return
+		}()
+		defer func() {
+			_ = chatReader.Close()
+			wg.Wait()
+			if err == nil {
+				err = providerErr
 			}
-			_ = chatWriter.Close()
 		}()
 		// Not Kimi here — this branch is for providers needing native-format
 		// conversion (Vertex, Anthropic, Bedrock), none of which need the
 		// header-sourced TTL fallback.
-		err := anthropicconv.TransformChatStreamToMessages(chatReader, writer, publicModel, metadata, 0, 0)
-		_ = chatReader.Close()
-		wg.Wait()
-		if err != nil {
-			return err
-		}
-		return providerErr
+		return anthropicconv.TransformChatStreamToMessages(chatReader, writer, publicModel, metadata, 0, 0)
 	}
 	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, conv.IsPassthrough(), deepSeekNativeCapableFor(modelID, converterModelID, cred))
 }
